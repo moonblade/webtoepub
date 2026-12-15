@@ -10,8 +10,8 @@ from requests_html import HTMLSession
 from bs4 import BeautifulSoup
 from utils import custom_logger
 from mail import send_gmail
-import pypandoc
 import re
+import uuid
 from ebooklib import epub
 WANDERING_INN_URL_FRAGMENT = os.getenv("WANDERING_INN_URL_FRAGMENT", "wanderinginn")
 DATA_PATH = os.getenv("DATA_PATH", "/data")
@@ -299,40 +299,18 @@ def _extract_chapter_number(title: str) -> Optional[float]:
     return None
 
 
-def _build_epub_metadata_xml(title: str, author: str, series: str, series_index: Optional[float], language: str = "en-US") -> str:
-    """
-    Builds an OPF/Dublin Core XML metadata snippet for use with pandoc --epub-metadata.
-    Includes calibre:series and calibre:series_index meta tags so Calibre groups
-    chapters under the correct series/book.
-    """
-    def esc(s: str) -> str:
-        return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
-
-    lines = [
-        f'<dc:title>{esc(title)}</dc:title>',
-        f'<dc:creator opf:role="aut">{esc(author)}</dc:creator>',
-        f'<dc:subject>{esc(series)}</dc:subject>',
-        f'<dc:language>{esc(language)}</dc:language>',
-        f'<meta name="calibre:series" content="{esc(series)}"/>',
-    ]
-    if series_index is not None:
-        idx_str = str(int(series_index)) if series_index == int(series_index) else str(series_index)
-        lines.append(f'<meta name="calibre:series_index" content="{idx_str}"/>')
-    return "\n".join(lines)
-
-
 def convert_to_epub(entry: Entry, feed: FeedItem, chapter_index: Optional[int] = None):
     """
-    Converts the cleaned content of an entry to an EPUB file.
-    Embeds rich metadata (author, series, series_index, subject) so Calibre
-    can group chapters by book/series.
+    Converts the cleaned content of an entry to an EPUB file using ebooklib.
+    Embeds calibre:series and calibre:series_index metadata (name= form) so
+    Kavita and Calibre group all chapters under the correct series.
     """
-    import tempfile
+    CSS_PATH = os.path.join(os.path.dirname(__file__), "epub.css")
 
     feed_path = os.path.join(DATA_PATH, sanitize_filename(feed.name))
     cleaned_html_path = os.path.join(feed_path, "cleaned", f"{sanitize_filename(entry.title)}.html")
-    epub_file_path_no_space = os.path.join(feed_path, f"{sanitize_filename(entry.get_file_name())}.epub")
     epub_file_path = os.path.join(feed_path, f"{sanitize_filename(entry.title)}.epub")
+
     MIN_EPUB_BYTES = 6_000
     if os.path.exists(epub_file_path):
         if os.path.getsize(epub_file_path) >= MIN_EPUB_BYTES:
@@ -341,50 +319,56 @@ def convert_to_epub(entry: Entry, feed: FeedItem, chapter_index: Optional[int] =
         os.remove(epub_file_path)
     logger.info(f"Converting cleaned content from {cleaned_html_path} to EPUB")
 
-    # Determine author: use feed.author if set, else fall back to feed title
     author = feed.author if feed.author else feed.title
-
-    # Determine series_index: prefer explicit chapter_index, then extract from title
     series_idx: Optional[float] = float(chapter_index) if chapter_index is not None else _extract_chapter_number(entry.title)
+    idx_str = str(int(series_idx)) if series_idx is not None and series_idx == int(series_idx) else str(series_idx) if series_idx is not None else None
 
-    # Write OPF metadata XML to a temp file (pandoc --epub-metadata supports calibre meta tags)
-    metadata_xml = _build_epub_metadata_xml(
-        title=entry.title,
-        author=author,
-        series=feed.title,
-        series_index=series_idx,
+    # Build EPUB
+    book = epub.EpubBook()
+    book.set_identifier(str(uuid.uuid4()))
+    book.set_title(entry.title)
+    book.set_language("en")
+    book.add_author(author)
+    # calibre:series metadata — name= attribute form is what Kavita reads
+    book.add_metadata(None, "meta", "", {"name": "calibre:series", "content": feed.title})
+    if idx_str is not None:
+        book.add_metadata(None, "meta", "", {"name": "calibre:series_index", "content": idx_str})
+
+    # CSS
+    with open(CSS_PATH, encoding="utf-8") as f:
+        css_content = f.read()
+    css_item = epub.EpubItem(uid="style", file_name="style/main.css", media_type="text/css", content=css_content)
+    book.add_item(css_item)
+
+    # Chapter content
+    with open(cleaned_html_path, encoding="utf-8") as f:
+        body_html = f.read()
+
+    chapter_xhtml = (
+        "<?xml version='1.0' encoding='utf-8'?>"
+        "<!DOCTYPE html>"
+        "<html xmlns='http://www.w3.org/1999/xhtml' xml:lang='en'>"
+        "<head>"
+        f"<title>{entry.title}</title>"
+        "<link rel='stylesheet' type='text/css' href='../style/main.css'/>"
+        "</head>"
+        "<body>"
+        f"<h1>{entry.title}</h1>"
+        + body_html +
+        "</body></html>"
     )
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.xml', delete=False, encoding='utf-8') as mf:
-        mf.write(metadata_xml)
-        metadata_file_path = mf.name
 
-    # Prepend an <h1> with the chapter title so it appears as a heading inside the EPUB
-    with open(cleaned_html_path, 'r', encoding='utf-8') as f:
-        cleaned_html_content = f.read()
-    titled_html_content = f'<h1>{entry.title}</h1>\n{cleaned_html_content}'
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.html', delete=False, encoding='utf-8') as tf:
-        tf.write(titled_html_content)
-        titled_html_path = tf.name
+    chap = epub.EpubHtml(uid="chapter1", file_name="chapter1.xhtml", title=entry.title, lang="en")
+    chap.content = chapter_xhtml.encode("utf-8")
+    chap.add_item(css_item)
+    book.add_item(chap)
 
-    try:
-        extra_args = [
-            '--epub-metadata', metadata_file_path,
-            '--metadata', 'lang=en-US',
-            '--css', "./epub.css",
-            '--epub-title-page=false'
-        ]
+    book.toc = [epub.Link("chapter1.xhtml", entry.title, "chapter1")]
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = [chap]
 
-        pypandoc.convert_file(
-            titled_html_path,
-            'epub',
-            outputfile=epub_file_path_no_space,
-            extra_args=extra_args
-        )
-    finally:
-        os.unlink(metadata_file_path)
-        os.unlink(titled_html_path)
-
-    os.rename(epub_file_path_no_space, epub_file_path)
+    epub.write_epub(epub_file_path, book)
     logger.info(f"EPUB file saved to {epub_file_path}")
 
 def prepare_email(entry: Entry, feed: FeedItem):
