@@ -319,7 +319,7 @@ def convert_to_epub(entry: Entry, feed: FeedItem, chapter_index: Optional[int] =
         os.remove(epub_file_path)
     logger.info(f"Converting cleaned content from {cleaned_html_path} to EPUB")
 
-    author = feed.author if feed.author else feed.title
+    author = feed.author if feed.author else feed.name
     series_idx: Optional[float] = float(chapter_index) if chapter_index is not None else _extract_chapter_number(entry.title)
     idx_str = str(int(series_idx)) if series_idx is not None and series_idx == int(series_idx) else str(series_idx) if series_idx is not None else None
 
@@ -330,7 +330,7 @@ def convert_to_epub(entry: Entry, feed: FeedItem, chapter_index: Optional[int] =
     book.set_language("en")
     book.add_author(author)
     # calibre:series metadata — name= attribute form is what Kavita reads
-    book.add_metadata(None, "meta", "", {"name": "calibre:series", "content": feed.title})
+    book.add_metadata(None, "meta", "", {"name": "calibre:series", "content": feed.name})
     if idx_str is not None:
         book.add_metadata(None, "meta", "", {"name": "calibre:series_index", "content": idx_str})
 
@@ -382,7 +382,7 @@ def prepare_email(entry: Entry, feed: FeedItem):
     if not os.path.exists(epub_file_path):
         logger.error(f"EPUB file not found: {epub_file_path}")
         return None
-    if has_entry(entry, feed_title=feed.title):
+    if has_entry(entry, feed_title=feed.name):
         return None
     return EmailBatch(entry=entry, feed=feed, epub_path=epub_file_path)
 
@@ -412,7 +412,7 @@ def send_batch_emails(email_batch: List[EmailBatch], feed: Feed):
         for batch in email_batch:
             logger.info(f"Sending email with EPUB file: {batch.epub_path}")
             send_gmail(
-                subject=f"{batch.feed.title} - {batch.entry.title} | {batch.entry.link}",
+                subject=f"{batch.feed.name} - {batch.entry.title} | {batch.entry.link}",
                 content=f"EPUB file for {batch.entry.title} is attached.",
                 attachment_path=batch.epub_path
             )
@@ -428,14 +428,14 @@ def send_email(entry: Entry, feed: FeedItem):
     if not os.path.exists(epub_file_path):
         logger.error(f"EPUB file not found: {epub_file_path}")
         return
-    if has_entry(entry, feed_title=feed.title):
+    if has_entry(entry, feed_title=feed.name):
         return
     if feed.dry_run:
         logger.info(f"DRY RUN: Would have sent email with EPUB file: {epub_file_path}")
     else:
         logger.info(f"Sending email with EPUB file: {epub_file_path}")
         send_gmail(
-            subject=f"{feed.title} - {entry.title}",
+            subject=f"{feed.name} - {entry.title}",
             content=f"EPUB file for {entry.title} is attached.",
             attachment_path=epub_file_path
         )
@@ -530,17 +530,15 @@ def process_entry(entry: Entry, feed: FeedItem, skip_email_prep: bool = False, s
     Processes a single entry in a feed.
     """
     try:
-        feed.title = re.sub(r"\[.*?\]", "", feed.title)
-        feed.title = feed.title.strip()
         entry.title = re.sub(r"\[.*?\]", "", entry.title)
         entry.title = entry.title.strip()
         if WANDERING_INN_URL_FRAGMENT in entry.link:
             entry.entryType = EntryType.wanderinginn
-            entry.title = feed.title + " - " + entry.title
+            entry.title = feed.name + " - " + entry.title
             if entry.ignore():
                 logger.info(f"Ignoring entry: {entry.title}")
                 return
-            if has_entry(entry, feed_title=feed.title):
+            if has_entry(entry, feed_title=feed.name):
                 return
         if not skip_date:
             entry.title = entry.get_date() + " - " + entry.title
@@ -572,17 +570,17 @@ def create_compiled_ebook(entries: List[Entry], feed: FeedItem):
     compiled_epub_filename = f"{sanitize_filename(feed.name)}_compiled.epub"
     compiled_epub_path = os.path.join(feed_path, compiled_epub_filename)
 
-    logger.info(f"Creating compiled ebook for {feed.title} with {len(entries)} chapters")
+    logger.info(f"Creating compiled ebook for {feed.name} with {len(entries)} chapters")
 
-    author = feed.author if feed.author else feed.title
+    author = feed.author if feed.author else feed.name
 
     merged = epub.EpubBook()
-    merged.set_identifier(f"compiled-{sanitize_filename(feed.title)}")
-    merged.set_title(f"{feed.title} - Complete")
+    merged.set_identifier(f"compiled-{sanitize_filename(feed.name)}")
+    merged.set_title(f"{feed.name} - Complete")
     merged.set_language("en")
     merged.add_author(author)
-    merged.add_metadata('DC', 'subject', feed.title)
-    merged.add_metadata(None, 'meta', '', {'name': 'calibre:series', 'content': feed.title})
+    merged.add_metadata('DC', 'subject', feed.name)
+    merged.add_metadata(None, 'meta', '', {'name': 'calibre:series', 'content': feed.name})
     merged.add_metadata(None, 'meta', '', {'name': 'calibre:series_index', 'content': '1'})
 
     spine = ['nav']
@@ -675,7 +673,7 @@ def process_feed_item(feed: FeedItem):
         for entry in entries:
             try:
                 entry = Entry(**entry)
-                if not has_entry(entry, feed_title=feed.title):
+                if not has_entry(entry, feed_title=feed.name):
                     unprocessed_entries.append(entry)
             except Exception as e:
                 logger.exception(f"Error checking entry: {e}")
@@ -693,7 +691,7 @@ def process_feed_item(feed: FeedItem):
                 all_chapters = get_royal_road_chapters(feed.url)
                 if all_chapters:
                     # Filter to only unprocessed chapters and reverse to get oldest first
-                    unprocessed_entries = [entry for entry in all_chapters if not has_entry(entry, feed_title=feed.title)]
+                    unprocessed_entries = [entry for entry in all_chapters if not has_entry(entry, feed_title=feed.name)]
                     logger.info(f"Found {len(unprocessed_entries)} unprocessed chapters from Royal Road TOC")
                     
                     # If TOC has no unprocessed entries, mark original RSS entries as processed to avoid reprocessing
@@ -721,7 +719,7 @@ def process_feed_item(feed: FeedItem):
                 # Use the first entry as representative
                 if processed_entries:
                     representative_entry = processed_entries[0]
-                    representative_entry.title = f"{feed.title} - Complete ({len(processed_entries)} chapters)"
+                    representative_entry.title = f"{feed.name} - Complete ({len(processed_entries)} chapters)"
                     email_batch.append(EmailBatch(
                         entry=representative_entry,
                         feed=feed,
